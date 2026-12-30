@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -95,6 +97,143 @@ def compare(lock: Any, current: Any, verify: bool) -> Dict[str, Any]:
     return verify_lock(lock, current) if verify else diff_locks(lock, current)
 
 
+
+def _strict(a: argparse.Namespace, result: Dict[str, Any]) -> Dict[str, Any]:
+    if getattr(a, "strict", False):
+        from .engine import apply_strict
+        return apply_strict(result)
+    return result
+
+
+
+def _seal(lock):
+    from . import engine as _eng
+    return _eng.seal_lock(lock)
+
+
+def _integrity(a, result, *labeled, current=None):
+    from . import engine as _eng
+    extra = []
+    for label, obj in labeled:
+        extra.extend(_eng.integrity_findings(obj, label))
+    result = _eng.add_findings(result, extra)
+    if getattr(a, "strict", False):
+        result = _eng.apply_strict_integrity(result)
+    if getattr(a, "explain", False):
+        result = dict(result)
+        b = labeled[0][1]
+        c = current if current is not None else labeled[-1][1]
+        result["explain"] = _eng.explain_changes(b, c)
+    return result
+
+
+
+def _approvals(a, result, new_obj):
+    """--strict only: skip changes approved in the approvals file (exact new-definition hash)."""
+    from . import engine as _eng
+    path = getattr(a, "approvals", None)
+    if not getattr(a, "strict", False):
+        return result
+    if path is None:
+        path = _eng.APPROVALS_DEFAULT
+        if not os.path.exists(path):
+            return result
+    elif not os.path.exists(path):
+        raise MCPLockError("approvals file not found: %s" % path)
+    entries, notes = _eng.load_approvals(path)
+    try:
+        hashes = _eng.definition_hashes(new_obj)
+    except MCPLockError:
+        hashes = {}
+    return _eng.apply_approvals(result, entries, hashes, notes)
+
+
+def cmd_approve(a):
+    from . import engine as _eng
+    src = load_json_file(a.snapshot)
+    hashes = _eng.definition_hashes(src)
+    key = "%s/%s" % (a.server, a.tool) if getattr(a, "server", None) else a.tool
+    if key not in hashes:
+        raise MCPLockError("tool %r not found in %s" % (key, a.snapshot))
+    path = a.approvals or _eng.APPROVALS_DEFAULT
+    doc = _eng.write_approval(path, a.tool, hashes[key], reason=a.reason, expires=a.expires,
+                              allow_critical=a.allow_critical, server=getattr(a, "server", None))
+    write_json_file(path, doc)
+    print("approved %s (definition %s) -> %s" % (key, hashes[key][:12], path))
+    return 0
+
+
+def cmd_discover(a):
+    from . import engine as _eng
+    res = _eng.discover_configs(home=a.home, project=a.project)
+    locked = []
+    lock_failed = False
+    if a.lock:
+        if not a.allow_exec:
+            raise MCPLockError("discover --lock launches the configured stdio servers; pass --allow-exec to permit that")
+        out_dir = a.out_dir or "."
+        os.makedirs(out_dir, exist_ok=True)
+        for c in res["configs"]:
+            if c["status"] not in ("ok",) or not c.get("servers"):
+                continue
+            try:
+                fleet, _ = _eng.capture_config(c["path"], allow_exec=True, timeout=a.timeout)
+            except MCPLockError as exc:
+                locked.append({"client": c["client"], "scope": c["scope"], "path": c["path"], "error": str(exc)})
+                lock_failed = True
+                continue
+            fleet = _seal(fleet)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", "%s-%s" % (c["client"], c["scope"]))
+            dest = os.path.join(out_dir, "mcp-lock.%s.json" % safe)
+            write_json_file(dest, fleet)
+            locked.append({"client": c["client"], "scope": c["scope"], "path": c["path"], "lock": dest,
+                           "servers": sorted(fleet.get("servers", {}))})
+        res["locked"] = locked
+    if a.json:
+        _print_json(res)
+    else:
+        for c in res["configs"]:
+            if c["status"] == "missing":
+                continue
+            line = "%s (%s): %s [%s]" % (c["client"], c["scope"], c["path"], c["status"])
+            if c.get("problem"):
+                line += " " + c["problem"]
+            print(line)
+            for s in c.get("servers", []):
+                detail = s.get("command") or s.get("url") or s.get("snapshot") or ""
+                if isinstance(detail, list):
+                    detail = " ".join(detail)
+                extra = "".join(" %s=%s" % (k, json.dumps(s[k], sort_keys=True)) for k in ("env", "headers") if k in s)
+                print("    %s  %s  %s%s" % (s["name"], s["transport"], detail, extra))
+        print("Found %d config file(s), %d server(s), %d malformed" % (res["configs_found"], res["servers_found"], res["problems"]))
+        for l in locked:
+            if "error" in l:
+                print("  could not lock %s (%s): %s" % (l["client"], l["scope"], l["error"]))
+            else:
+                print("  locked %s (%s) -> %s" % (l["client"], l["scope"], l["lock"]))
+    return 3 if lock_failed else 0
+
+def _mdsafe(text):
+    """Make explain output safe for both a terminal and Markdown (tables, HTML, links)."""
+    s = str(text)
+    for ch in ("\\", "`", "*", "_", "|", "<", ">", "[", "]", "#"):
+        s = s.replace(ch, "\\" + ch)
+    return s.replace("\r", " ").replace("\n", " ")
+
+
+def _print_explain(result):
+    from . import engine as _eng
+    items = result.get("explain") or []
+    if not items:
+        return
+    print("Explanation of description changes (%d):" % len(items))
+    for it in items:
+        cats = ", ".join(it["guard_categories"]) if it["guard_categories"] else "none (plain change)"
+        srv = ("[%s] " % it["server"]) if it.get("server") else ""
+        print("  %s%s %s: %s" % (srv, _mdsafe(_eng.visible(str(it["tool"]))), _mdsafe(_eng.visible(str(it["location"]))), _mdsafe(_eng.visible(it["word_diff"]))))
+        print("      guard pattern matched: %s" % _eng.visible(cats))
+
+
 def print_result(result: Dict[str, Any]) -> None:
     from .engine import flatten_changes, visible
     print("MCPLock status: %s  (CRITICAL %d, BREAKING %d, WARNING %d, INFO %d)" % (
@@ -102,13 +241,14 @@ def print_result(result: Dict[str, Any]) -> None:
         result["counts"]["WARNING"], result["counts"]["INFO"]))
     for c in flatten_changes(result):
         prefix = ("[%s] " % c["server"]) if c.get("server") else ""
-        print("  [%-8s] %s%-24s %s" % (c["severity"], prefix, c["tool"], visible(c["message"])))
+        print("  [%-8s] %s%-24s %s" % (c["severity"], visible(prefix), visible(str(c["tool"])), visible(c["message"])))
 
 
 def cmd_lock(a: argparse.Namespace) -> int:
     lock = capture(a)
     probe = lock.get("_probe") if isinstance(lock, dict) else None
     lock = _strip_private(lock)
+    lock = _seal(lock)
     write_json_file(a.output, lock)
     if a.json:
         _print_json(lock)
@@ -128,11 +268,17 @@ def cmd_lock(a: argparse.Namespace) -> int:
 def cmd_verify(a: argparse.Namespace) -> int:
     lock = load_json_file(a.lock)
     current = capture(a)
-    result = compare(lock, _strip_private(current), verify=True)
+    current = _strip_private(current)
+    result = compare(lock, current, verify=True)
+    result = _strict(a, result)
+    result = _integrity(a, result, ("lockfile", lock), current=current)
+    result = _approvals(a, result, current)
     if a.json:
         _print_json(result)
     else:
         print_result(result)
+        if getattr(a, "explain", False):
+            _print_explain(result)
     return exit_code_for(result["status"], a.fail_on_warning)
 
 
@@ -140,10 +286,15 @@ def cmd_diff(a: argparse.Namespace) -> int:
     before = load_json_file(a.before)
     after = load_json_file(a.after)
     result = compare(before, after, verify=False)
+    result = _strict(a, result)
+    result = _integrity(a, result, ("before", before), ("after", after))
+    result = _approvals(a, result, after)
     if a.json:
         _print_json(result)
     else:
         print_result(result)
+        if getattr(a, "explain", False):
+            _print_explain(result)
     return exit_code_for(result["status"], a.fail_on_warning)
 
 
@@ -161,7 +312,7 @@ def cmd_scan(a: argparse.Namespace) -> int:
         print("Scanned %d tool(s): %d finding(s)" % (result["tool_count"], result["finding_count"]))
         for f in result["findings"]:
             print("  [%-8s] %s %s%s @ %s: %s" % (f["severity"], f["rule_id"], ("[%s] " % f["server"]) if f.get("server") else "",
-                                                 f["tool"], f["location"], visible(f["message"])))
+                                                 visible(str(f["tool"])), visible(str(f["location"])), visible(f["message"])))
     sev = worst_status(f["severity"] for f in result["findings"])
     return exit_code_for(sev, a.fail_on_warning)
 
@@ -190,6 +341,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_source(p)
     p.add_argument("--lock", default="mcp-lock.json")
     p.add_argument("--fail-on-warning", action="store_true")
+    p.add_argument("--approvals", metavar="FILE",
+                   help="approvals file (default .mcplock-approvals.json if present); with --strict, approved changes are skipped")
+    p.add_argument("--strict", action="store_true",
+                   help="also fail (exit 1) on an added tool or a description change")
+    p.add_argument("--explain", action="store_true",
+                   help="show a word-level diff of each changed description and the guard pattern that matched")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_verify)
 
@@ -197,6 +354,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("before")
     p.add_argument("after")
     p.add_argument("--fail-on-warning", action="store_true")
+    p.add_argument("--approvals", metavar="FILE",
+                   help="approvals file (default .mcplock-approvals.json if present); with --strict, approved changes are skipped")
+    p.add_argument("--strict", action="store_true",
+                   help="also fail (exit 1) on an added tool or a description change")
+    p.add_argument("--explain", action="store_true",
+                   help="show a word-level diff of each changed description and the guard pattern that matched")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_diff)
 
@@ -206,6 +369,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-warning", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_scan)
+
+
+    p = sub.add_parser("approve", help="record an approved change (tool + hash of its new definition) in the approvals file")
+    p.add_argument("--tool", required=True)
+    p.add_argument("--snapshot", required=True, help="snapshot or lockfile holding the approved new definition")
+    p.add_argument("--server", help="fleet server name")
+    p.add_argument("--reason")
+    p.add_argument("--expires", help="YYYY-MM-DD (UTC) or ISO 8601 time")
+    p.add_argument("--allow-critical", action="store_true", help="also approve critical findings such as hidden instructions")
+    p.add_argument("--approvals", metavar="FILE", help="default .mcplock-approvals.json")
+    p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("discover", help="read-only: find MCP client configs (Claude Desktop, Cursor, VS Code, Windsurf) and list their servers")
+    p.add_argument("--home", help="home directory to search (default: HOME)")
+    p.add_argument("--project", help="project directory for .cursor/mcp.json and .vscode/mcp.json (default: current directory)")
+    p.add_argument("--lock", action="store_true", help="also capture and lock the discovered servers (requires --allow-exec)")
+    p.add_argument("--allow-exec", action="store_true")
+    p.add_argument("--timeout", type=float, default=15.0)
+    p.add_argument("--out-dir", help="directory for lockfiles written by --lock (default: current directory)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_discover)
 
     p = sub.add_parser("demo", help="run the built-in lock/mutate/verify demo")
     p.add_argument("--out-dir", help="keep demo report outputs in this directory")
@@ -230,6 +414,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return int(a.func(a))
     except MCPLockError as exc:
         sys.stderr.write("mcp-lock: error: %s\n" % exc)
+        return EXIT_ERROR
+    except OSError as exc:
+        sys.stderr.write("mcp-lock: error: %s\n" % exc)
+        return EXIT_ERROR
+    except RecursionError:
+        sys.stderr.write("mcp-lock: error: input is nested too deeply to process\n")
         return EXIT_ERROR
     except BrokenPipeError:
         return EXIT_ERROR

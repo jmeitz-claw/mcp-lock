@@ -14,7 +14,7 @@ class TestMCPLockLite(PaidSymbolChecks, LiteChecks, unittest.TestCase):
     gum = "https://meitzcraft7.gumroad.com/l/mjtrsw"
     paid = [["mcp"], ["ci-check"], ["history"]]
     package = "mcp_lock_lite"
-    allowed_modules = {"__init__.py", "__main__.py", "cli.py", "engine.py", "demo.py"}
+    allowed_modules = {"__init__.py", "__main__.py", "cli.py", "engine.py", "demo.py", "description_guard.py"}
 
     def test_demo(self):
         code, out, err = run(main, ["demo"])

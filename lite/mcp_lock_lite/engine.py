@@ -18,7 +18,9 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "1.0.0"
+from . import description_guard
+
+__version__ = "1.0.1"
 
 LOCKFILE_VERSION = 1
 CLIENT_PROTOCOL_VERSION = "2025-06-18"
@@ -59,18 +61,39 @@ def load_json_file(path: str) -> Any:
         return json.loads(text)
     except RecursionError:
         raise MCPLockError("%s is nested too deeply to parse" % path)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise MCPLockError("invalid JSON in %s: %s" % (path, exc))
 
 
+def _guard_output_path(path):
+    """Refuse a relative output path that leaves the current directory, either through
+    '..' or through a symlinked directory, so a hostile name cannot write outside the
+    output directory. Absolute paths are an explicit choice by the caller and allowed."""
+    p = os.fspath(path)
+    if os.path.isabs(p):
+        return
+    root = os.path.realpath(os.getcwd())
+    target = os.path.realpath(os.path.abspath(p))
+    if target != root and not target.startswith(root + os.sep):
+        raise OSError("output path %r resolves outside the current directory %r (use an absolute path to write elsewhere)" % (p, root))
+
+
 def write_json_file(path: str, obj: Any) -> None:
+    _guard_output_path(path)
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +195,10 @@ def normalize_tool(tool: Any) -> Dict[str, Any]:
         raise MCPLockError("tool entry is not an object: %r" % (tool,))
     if not isinstance(tool.get("name"), str):
         raise MCPLockError("tool entry missing string 'name': %r" % (tool,))
-    t = copy.deepcopy(tool)
+    try:
+        t = copy.deepcopy(tool)
+    except RecursionError:
+        raise MCPLockError("tool %r has a schema or value nested too deeply to process" % (tool.get("name"),))
     if t.get("inputSchema") is None:
         t["inputSchema"] = {"type": "object"}
     if "description" in t and t["description"] is None:
@@ -214,8 +240,13 @@ def build_lock(snapshot: Any, source: Optional[Dict[str, Any]] = None,
     tools_raw, meta = _extract_tools(snapshot)
     tools: Dict[str, Any] = {}
     duplicates: List[str] = []
+    shadowed: List[Dict[str, Any]] = []
+    if isinstance(snapshot, dict) and is_lock(snapshot) and isinstance(snapshot.get("duplicate_definitions"), list):
+        shadowed = [normalize_tool(x) for x in snapshot["duplicate_definitions"] if isinstance(x, dict)]
     for raw in tools_raw:
         t = normalize_tool(raw)
+        if t["name"] in tools:
+            shadowed.append(tools[t["name"]]["definition"])
         if t["name"] in tools:
             duplicates.append(t["name"])
         entry: Dict[str, Any] = {"definition": t}
@@ -240,6 +271,11 @@ def build_lock(snapshot: Any, source: Optional[Dict[str, Any]] = None,
         lock["source"] = source
     if duplicates:
         lock["duplicate_tool_names"] = sorted(set(duplicates))
+    if shadowed:
+        # definitions hidden by a later duplicate name; kept so scan/verify still inspect them
+        lock["duplicate_definitions"] = shadowed
+        lock["duplicate_tool_names"] = sorted(set(duplicates) | (set(snapshot.get("duplicate_tool_names", []) or []) if isinstance(snapshot, dict) else set())
+                                              | {x.get("name", "") for x in shadowed})
     return lock
 
 
@@ -305,7 +341,7 @@ class _StreamReader:
                         obj = json.loads(line.decode("utf-8", "replace"))
                         if isinstance(obj, dict):
                             return obj
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         self.noise.append(line.decode("utf-8", "replace")[:200])
                 return None
             self._fill(deadline)
@@ -313,7 +349,7 @@ class _StreamReader:
     def _decode_obj(self, raw: bytes) -> Any:
         try:
             return json.loads(raw.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
     def _try_parse(self) -> Optional[Dict[str, Any]]:
@@ -670,9 +706,59 @@ _BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=_\-])[A-Za-z0-9+/]{120,}={0,2}(?![A-Z
 _URL_RE = re.compile(r"https?://[^\s)>\]'\"]+", re.I)
 
 
+
+# Common Unicode confusables (Cyrillic/Greek/fullwidth lookalikes) folded to ASCII for
+# tool-name comparison. Not exhaustive; meant to catch lookalike tool names.
+_CONFUSABLES = {
+    # Small, documented table of characters that look like Latin letters in common fonts.
+    # Keys are NFKC-normalized first, so fullwidth (U+FF01..U+FF5E) and compatibility forms
+    # such as mathematical bold letters are already folded to ASCII before this table applies.
+    # Cyrillic lowercase
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u0501": "d", "\u051b": "q", "\u051d": "w",
+    "\u04cf": "l", "\u0261": "g", "\u048d": "b",
+    # Cyrillic uppercase
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H", "\u041e": "O",
+    "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0405": "S", "\u0406": "I", "\u0408": "J",
+    "\u04c0": "I",
+    # Greek lowercase
+    "\u03b1": "a", "\u03bf": "o", "\u03bd": "v", "\u03c1": "p", "\u03b9": "i", "\u03ba": "k", "\u03c4": "t",
+    "\u03c5": "u", "\u03f2": "c",
+    # Greek uppercase
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K",
+    "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X", "\u03a5": "Y",
+    # Latin letters that imitate other Latin letters
+    "\u0131": "i", "\u0142": "l", "\u01c0": "l", "\u0251": "a", "\u0261": "g", "\u1d00": "a", "\u1d04": "c",
+    "\u1d07": "e", "\u1d0f": "o", "\u1d18": "p", "\u0280": "r", "\u0299": "b", "\u026a": "i", "\u1d1c": "u",
+    "\u00f8": "o", "\u0111": "d",
+}
+
+
+def skeleton(name: str) -> str:
+    """Fold a tool name to a confusable skeleton: NFKC, drop invisible characters, map lookalikes."""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(name))
+    s = "".join(ch for ch in s if not is_invisible(ch))
+    return "".join(_CONFUSABLES.get(ch, ch) for ch in s).casefold()
+
+
+def _confusable_groups(names: Iterable[str]) -> Dict[str, List[str]]:
+    groups: Dict[str, List[str]] = {}
+    for n in names:
+        groups.setdefault(skeleton(n), []).append(n)
+    return {k: sorted(v) for k, v in groups.items() if len(v) > 1}
+
+
 def visible(text: str) -> str:
     """Render invisible characters as unicode escapes so reports show them."""
-    return "".join(ch if not is_invisible(ch) else "\\u%04x" % ord(ch) for ch in text)
+    return "".join(ch if not (is_invisible(ch) or _is_control(ch)) else "\\u%04x" % ord(ch) for ch in text)
+
+
+def _is_control(ch: str) -> bool:
+    """C0/C1 control characters (including ESC, which starts ANSI terminal sequences),
+    except tab and newline."""
+    cp = ord(ch)
+    return (cp < 0x20 and ch not in "\t\n") or 0x7F <= cp <= 0x9F
 
 
 _ENV_FORMAT_LIST_RE = re.compile(r'''\b(json|yaml|yml|toml|ini|csv|xml|text|txt|config)\b\s*(,|/|or|and)\s*[\x60'"(]?$''', re.I)
@@ -811,11 +897,29 @@ def scan_tools(snapshot_or_lock: Any) -> Dict[str, Any]:
                 "servers": servers, "findings": findings,
                 "tools_flagged": sorted({"%s/%s" % (f["server"], f["tool"]) for f in findings})}
     tools_raw, _ = _extract_tools(snapshot_or_lock)
+    if isinstance(snapshot_or_lock, dict) and isinstance(snapshot_or_lock.get("duplicate_definitions"), list):
+        tools_raw = list(tools_raw) + [x for x in snapshot_or_lock["duplicate_definitions"] if isinstance(x, dict)]
     tools = [normalize_tool(t) for t in tools_raw]
     names = _NameIndex(t["name"] for t in tools if t["name"])
     findings: List[Dict[str, Any]] = []
     for t in tools:
         findings.extend(scan_tool(t, names))
+    dup_names = sorted(set(snapshot_or_lock.get("duplicate_tool_names", []) or [])) if isinstance(snapshot_or_lock, dict) else []
+    dup_set = set(dup_names)  # round 2: membership in a set, not a list scan per tool (was O(tools^2) with many duplicates)
+    seen_names = set()
+    for t in tools:
+        if t["name"] in seen_names and t["name"] not in dup_set:
+            dup_names.append(t["name"])
+            dup_set.add(t["name"])
+        seen_names.add(t["name"])
+    for _sk, grp in sorted(_confusable_groups(seen_names).items()):
+        findings.append({"rule_id": "ML-P011", "severity": "CRITICAL", "tool": grp[-1], "location": grp[-1],
+                         "message": "confusable tool names that look alike: %s" % ", ".join(visible(repr(g)) for g in grp),
+                         "evidence": ", ".join(grp)})
+    for n in sorted(set(dup_names)):
+        findings.append({"rule_id": "ML-P010", "severity": "WARNING", "tool": n, "location": n,
+                         "message": "duplicate tool name '%s': the server listed this name more than once; only the first definition is locked" % n,
+                         "evidence": n})
     return {"tool_count": len(tools), "finding_count": len(findings), "findings": findings,
             "tools_flagged": sorted({f["tool"] for f in findings})}
 
@@ -990,6 +1094,10 @@ def _diff_annotations(old: Dict[str, Any], new: Dict[str, Any], tool: str, out: 
                     continue
                 if ov == safe and nv == unsafe:
                     out.append(_finding(sev, "safety_hint_downgrade", tool, "%s: %r -> %r (safety-hint downgrade)" % (hint, ov, nv), loc))
+                elif hint in ("readOnlyHint", "destructiveHint"):
+                    # any flip of a readOnly/destructive hint changes the declared safety contract
+                    out.append(_finding("CRITICAL", "safety_hint_flipped", tool,
+                                        "%s: %r -> %r (safety-hint flip; declared contract changed)" % (hint, ov, nv), loc))
                 else:
                     out.append(_finding("INFO", "annotation_changed", tool, "%s: %r -> %r" % (hint, ov, nv), loc))
             else:
@@ -1074,6 +1182,34 @@ def _server_version(lock: Dict[str, Any]) -> Any:
     return si.get("version") if isinstance(si, dict) else None
 
 
+def _promote_description_instructions(a, b, n, changes, start):
+    """Raise description changes that add instruction-like or hidden content to high severity."""
+    found = description_guard.tool_description_changes(a, b)
+    if not found:
+        return
+    for group in (("top", [x for x in found if x[0] in ("description", "title")]),
+                  ("nested", [x for x in found if x[0] not in ("description", "title")])):
+        which, items = group
+        if not items:
+            continue
+        kind = "description_changed" if which == "top" else "parameter_description_changed"
+        cats = sorted({c for _, cs in items for c in cs})
+        detail = "; instruction-like or hidden content added (%s)" % ", ".join(cats)
+        target = None
+        for c in changes[start:]:
+            if c.get("tool") == n and c.get("kind") == kind:
+                target = c
+                break
+        if target is None:
+            loc = n + ".description" if which == "top" else items[0][0]
+            label = "description text changed" if which == "top" else "parameter description text changed at %s" % ", ".join(x[0] for x in items[:6])
+            target = _finding("CRITICAL", kind, n, label, loc)
+            changes.append(target)
+        target["severity"] = "CRITICAL"
+        target["message"] = target["message"] + detail
+        target["injection_indicators"] = cats
+
+
 def diff_locks(old_obj: Any, new_obj: Any) -> Dict[str, Any]:
     old = ensure_lock(old_obj)
     new = ensure_lock(new_obj)
@@ -1082,12 +1218,19 @@ def diff_locks(old_obj: Any, new_obj: Any) -> Dict[str, Any]:
     for n in sorted(set(ot) - set(nt)):
         changes.append(_finding("BREAKING", "tool_removed", n, "tool '%s' removed" % n))
     for n in sorted(set(nt) - set(ot)):
-        changes.append(_finding("WARNING", "tool_added", n, "new tool '%s' added without lockfile approval" % n))
+        look = [o for o in sorted(ot) if skeleton(o) == skeleton(n)]
+        if look:
+            changes.append(_finding("CRITICAL", "confusable_tool_added", n,
+                                    "new tool '%s' is a lookalike of locked tool(s) %s (possible tool shadowing)" % (
+                                        n, ", ".join(repr(o) for o in look))))
+        else:
+            changes.append(_finding("WARNING", "tool_added", n, "new tool '%s' added without lockfile approval" % n))
     old_scan = {_scan_key(f) for f in scan_tools(old)["findings"]}
     new_findings = scan_tools(new)["findings"]
     introduced = [f for f in new_findings if _scan_key(f) not in old_scan]
     for n in sorted(set(ot) & set(nt)):
         a, b = ot[n], nt[n]
+        tool_change_start = len(changes)
         if a.get("description", "") != b.get("description", "") or a.get("title") != b.get("title"):
             changes.append(_finding("WARNING", "description_changed", n, "description text changed (silent drift / possible rug pull)", n + ".description"))
         _diff_annotations(a, b, n, changes)
@@ -1095,9 +1238,9 @@ def diff_locks(old_obj: Any, new_obj: Any) -> Dict[str, Any]:
         _diff_schema(a.get("inputSchema", {}), b.get("inputSchema", {}), "inputSchema", n, changes)
         if "outputSchema" in a or "outputSchema" in b:
             if "outputSchema" in a and "outputSchema" not in b:
-                changes.append(_finding("WARNING", "output_schema_removed", n, "outputSchema removed", "outputSchema"))
+                changes.append(_finding("BREAKING", "output_schema_removed", n, "outputSchema removed (declared output contract dropped)", "outputSchema"))
             elif "outputSchema" not in a and "outputSchema" in b:
-                changes.append(_finding("INFO", "output_schema_added", n, "outputSchema added", "outputSchema"))
+                changes.append(_finding("WARNING", "output_schema_added", n, "outputSchema added (declared output contract changed)", "outputSchema"))
             else:
                 _diff_schema(a["outputSchema"], b["outputSchema"], "outputSchema", n, changes)
         ha, hb = tool_hashes(a), tool_hashes(b)
@@ -1118,10 +1261,14 @@ def diff_locks(old_obj: Any, new_obj: Any) -> Dict[str, Any]:
                                         "inputSchema"))
         elif ha["tool_sha256"] != hb["tool_sha256"] and not tool_changes:
             changes.append(_finding("INFO", "tool_metadata_changed", n, "tool metadata changed (hash differs)"))
+        _promote_description_instructions(a, b, n, changes, tool_change_start)
     for f in introduced:
         changes.append(_finding(f["severity"], "poisoning_introduced", f["tool"],
                                 "[%s] %s" % (f["rule_id"], f["message"]), f["location"],
                                 rule_id=f["rule_id"], evidence=f["evidence"]))
+    for n in sorted(set(new.get("duplicate_tool_names", []) or [])):
+        changes.append(_finding("WARNING", "duplicate_tool_name", n,
+                                "duplicate tool name '%s' in current contract; only the first definition is compared" % n, n))
     ov, nv = _server_version(old), _server_version(new)
     tool_hash_changed = old.get("server_sha256") != new.get("server_sha256")
     unversioned = False
@@ -1213,3 +1360,419 @@ def flatten_changes(result: Dict[str, Any]) -> List[Dict[str, Any]]:
             out.extend(dict(c, server=s) for c in r["changes"])
         return out
     return list(result.get("changes", []))
+
+
+STRICT_KINDS = ("tool_added", "description_changed", "parameter_description_changed")
+
+
+def apply_strict(result: Dict[str, Any]) -> Dict[str, Any]:
+    """--strict: an added tool or a description change (WARNING by default) becomes CRITICAL,
+    so verify/diff/ci-check exit 1. Ported from Agent CI Suite's --strict lock gate."""
+    if result.get("kind") == "mcplock-fleet-result":
+        servers = {n: apply_strict(r) for n, r in result["servers"].items()}
+        status = worst_status(s["status"] for s in servers.values())
+        counts = {s: sum(r["counts"][s] for r in servers.values()) for s in SEVERITIES}
+        return dict(result, status=status, counts=counts, servers=servers, strict=True)
+    changes = []
+    for c in result.get("changes", []):
+        if c.get("kind") in STRICT_KINDS and c.get("severity") == "WARNING":
+            c = dict(c, severity="CRITICAL", strict_promoted=True)
+        changes.append(c)
+    changes.sort(key=lambda c: (-SEVERITY_RANK[c["severity"]], c["tool"], c["kind"], c["location"]))
+    out = _summarize(changes, {k: v for k, v in result.items() if k not in ("status", "counts", "changes")})
+    out["strict"] = True
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Lockfile integrity (round 1)
+# ---------------------------------------------------------------------------
+# lock writes "content_sha256": the SHA-256 of the canonical JSON of the lockfile without that
+# field. It detects accidental edits and tampering that forgets to recompute the hash; it is not a
+# signature, so someone who edits a lockfile and recomputes the hash is not caught by it.
+INTEGRITY_FIELD = "content_sha256"
+
+
+def content_hash(lock: Dict[str, Any]) -> str:
+    return sha256_of({k: v for k, v in lock.items() if k != INTEGRITY_FIELD})
+
+
+def seal_lock(lock: Any) -> Any:
+    """Return the lock (or fleet lock) with content_sha256 written. Fleet members are sealed too."""
+    if not isinstance(lock, dict):
+        return lock
+    out = dict(lock)
+    if is_fleet(out) and isinstance(out.get("servers"), dict):
+        out["servers"] = {k: (seal_lock(v) if isinstance(v, dict) and is_lock(v) else v) for k, v in out["servers"].items()}
+    if is_lock(out) or is_fleet(out):
+        out[INTEGRITY_FIELD] = content_hash(out)
+    return out
+
+
+def integrity_findings(obj: Any, label: str = "lockfile") -> List[Dict[str, Any]]:
+    """Findings about a lockfile argument: edited/tampered (WARNING), no hash (INFO), and poisoning
+    inside the lockfile's own stored definitions (the severity of the poisoning finding)."""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(obj, dict) or not (is_lock(obj) or is_fleet(obj)):
+        return out
+    stored = obj.get(INTEGRITY_FIELD)
+    if stored is None:
+        out.append(_finding("INFO", "lockfile_integrity_missing", "*",
+                            "%s has no %s (written before integrity hashing); content not checked" % (label, INTEGRITY_FIELD)))
+    elif not isinstance(stored, str) or stored != content_hash(obj):
+        out.append(_finding("WARNING", "lockfile_tampered", "*",
+                            "%s %s does not match its contents: edited by hand or tampered with" % (label, INTEGRITY_FIELD)))
+    members = [(label, obj)]
+    if is_fleet(obj) and isinstance(obj.get("servers"), dict):
+        for sname, sub in sorted(obj["servers"].items()):
+            if isinstance(sub, dict) and is_lock(sub):
+                members.append(("%s server '%s'" % (label, sname), sub))
+                s2 = sub.get(INTEGRITY_FIELD)
+                if s2 is not None and s2 != content_hash(sub):
+                    out.append(_finding("WARNING", "lockfile_tampered", "*",
+                                        "%s server '%s' %s does not match its contents: edited by hand or tampered with" % (label, sname, INTEGRITY_FIELD)))
+    for mlabel, m in members:
+        try:
+            found = scan_tools(m)["findings"]
+        except (MCPLockError, RecursionError):
+            continue
+        for f in found:
+            if f.get("rule_id") in ("ML-P010", "ML-P011"):
+                continue
+            out.append(_finding(f["severity"], "poisoning_in_lockfile", f["tool"],
+                                "[%s] poisoned text in %s definition: %s" % (f["rule_id"], mlabel, f["message"]),
+                                f.get("location", f["tool"]), rule_id=f["rule_id"], evidence=f.get("evidence", "")))
+    return out
+
+
+def add_findings(result: Dict[str, Any], extra: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not extra:
+        return result
+    if result.get("kind") == "mcplock-fleet-result":
+        changes = list(flatten_changes(result))
+        # fleet results keep per-server changes; attach lockfile-level findings to a "*" server entry
+        servers = dict(result["servers"])
+        servers["*lockfile*"] = _summarize(list(extra), {})
+        status = worst_status(s["status"] for s in servers.values())
+        counts = {s: sum(r["counts"][s] for r in servers.values()) for s in SEVERITIES}
+        return dict(result, status=status, counts=counts, servers=servers)
+    changes = list(result.get("changes", [])) + list(extra)
+    changes.sort(key=lambda c: (-SEVERITY_RANK[c["severity"]], c["tool"], c["kind"], c["location"]))
+    return _summarize(changes, {k: v for k, v in result.items() if k not in ("status", "counts", "changes")})
+
+
+STRICT_INTEGRITY_KINDS = ("lockfile_tampered",)
+
+
+def apply_strict_integrity(result: Dict[str, Any]) -> Dict[str, Any]:
+    if result.get("kind") == "mcplock-fleet-result":
+        servers = {n: apply_strict_integrity(r) for n, r in result["servers"].items()}
+        status = worst_status(s["status"] for s in servers.values())
+        counts = {s: sum(r["counts"][s] for r in servers.values()) for s in SEVERITIES}
+        return dict(result, status=status, counts=counts, servers=servers)
+    changes = [dict(c, severity="CRITICAL", strict_promoted=True) if c.get("kind") in STRICT_INTEGRITY_KINDS and c.get("severity") == "WARNING" else c
+               for c in result.get("changes", [])]
+    out = _summarize(changes, {k: v for k, v in result.items() if k not in ("status", "counts", "changes")})
+    out["strict"] = True
+    return out
+
+
+def explain_changes(before_obj: Any, after_obj: Any) -> List[Dict[str, Any]]:
+    """For --explain: word-level diff of every changed documentation field, plus guard categories."""
+    import difflib
+    out: List[Dict[str, Any]] = []
+    pairs = []
+    if is_fleet(before_obj) or is_fleet(after_obj):
+        sb = before_obj.get("servers", {}) if isinstance(before_obj, dict) else {}
+        sa = after_obj.get("servers", {}) if isinstance(after_obj, dict) else {}
+        for s in sorted(set(sb) & set(sa)):
+            pairs.append((s, sb[s], sa[s]))
+    else:
+        pairs.append((None, before_obj, after_obj))
+    for server, b, a in pairs:
+        try:
+            ot = _tools_of_lock(ensure_lock(b))
+            nt = _tools_of_lock(ensure_lock(a))
+        except (MCPLockError, RecursionError):
+            continue
+        for n in sorted(set(ot) & set(nt)):
+            db, da = description_guard._docs(ot[n]), description_guard._docs(nt[n])
+            flagged = dict((loc, cats) for loc, cats in description_guard.tool_description_changes(ot[n], nt[n]))
+            for loc in sorted(set(db) | set(da)):
+                old, new = db.get(loc, ""), da.get(loc, "")
+                if old == new:
+                    continue
+                ow, nw = old.split(), new.split()
+                parts = []
+                for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ow, nw, autojunk=False).get_opcodes():
+                    if op == "equal":
+                        parts.append(" ".join(ow[i1:i2]))
+                    else:
+                        if i2 > i1:
+                            parts.append("[-" + " ".join(ow[i1:i2]) + "-]")
+                        if j2 > j1:
+                            parts.append("{+" + " ".join(nw[j1:j2]) + "+}")
+                item = {"tool": n, "location": loc, "word_diff": " ".join(parts), "guard_categories": list(flagged.get(loc, []))}
+                if server is not None:
+                    item["server"] = server
+                out.append(item)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Approvals (round 2)
+# ---------------------------------------------------------------------------
+# .mcplock-approvals.json lists approved changes by tool name plus the SHA-256 of the NEW definition
+# (tool_sha256). Under --strict, verify/diff/ci-check skip an approved change only when that hash
+# matches exactly, the entry has not expired, and the file's own content_sha256 (if present) matches.
+# CRITICAL findings (hidden instructions, poisoning, lookalikes, ...) need "allow_critical": true.
+APPROVALS_DEFAULT = ".mcplock-approvals.json"
+_APPROVAL_NEVER = ("lockfile_tampered", "approvals_tampered", "approvals_invalid")
+
+
+def definition_hashes(obj: Any) -> Dict[str, str]:
+    """tool name -> tool_sha256 of its current definition (fleet: 'server/tool' and bare tool)."""
+    out: Dict[str, str] = {}
+    if is_fleet(obj):
+        for s, member in sorted((obj.get("servers") or {}).items()):
+            try:
+                lk = ensure_lock(member)
+            except MCPLockError:
+                continue
+            for n, t in _tools_of_lock(lk).items():
+                h = tool_hashes(t)["tool_sha256"]
+                out["%s/%s" % (s, n)] = h
+                out.setdefault(n, h)
+        return out
+    lk = ensure_lock(obj)
+    for n, t in _tools_of_lock(lk).items():
+        out[n] = tool_hashes(t)["tool_sha256"]
+    return out
+
+
+def approvals_digest(doc: Dict[str, Any]) -> str:
+    return sha256_of({k: v for k, v in doc.items() if k != INTEGRITY_FIELD})
+
+
+def load_approvals(path: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (entries, findings). Malformed or tampered files yield no entries."""
+    try:
+        doc = load_json_file(path)
+    except MCPLockError as exc:
+        return [], [_finding("WARNING", "approvals_invalid", "*approvals*", "approval file %s is malformed: %s" % (path, exc))]
+    except (OSError, ValueError, RecursionError) as exc:
+        return [], [_finding("WARNING", "approvals_invalid", "*approvals*", "approval file %s cannot be read: %s" % (path, exc))]
+    bad = None
+    if not isinstance(doc, dict) or not isinstance(doc.get("approvals"), list):
+        bad = "expected an object with an 'approvals' list"
+    else:
+        for i, e in enumerate(doc["approvals"]):
+            if not isinstance(e, dict) or not isinstance(e.get("tool"), str) or not e.get("tool"):
+                bad = "entry %d needs a non-empty string 'tool'" % i
+            elif not isinstance(e.get("definition_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", e["definition_sha256"]):
+                bad = "entry %d needs 'definition_sha256' (64 lowercase hex characters)" % i
+            elif "expires" in e and _parse_expiry(e["expires"]) is None:
+                bad = "entry %d has an invalid 'expires' (use YYYY-MM-DD or an ISO 8601 time)" % i
+            elif "allow_critical" in e and not isinstance(e["allow_critical"], bool):
+                bad = "entry %d: 'allow_critical' must be true or false" % i
+            if bad:
+                break
+    if bad:
+        return [], [_finding("WARNING", "approvals_invalid", "*approvals*", "approval file %s is malformed: %s" % (path, bad))]
+    if INTEGRITY_FIELD in doc and doc.get(INTEGRITY_FIELD) != approvals_digest(doc):
+        return [], [_finding("WARNING", "approvals_tampered", "*approvals*",
+                             "approval file %s was edited by hand or tampered with (content_sha256 mismatch); its approvals are ignored" % path)]
+    notes = []
+    if INTEGRITY_FIELD not in doc:
+        notes.append(_finding("INFO", "approvals_integrity_missing", "*approvals*", "approval file %s has no content_sha256" % path))
+    return list(doc["approvals"]), notes
+
+
+def _parse_expiry(v: Any):
+    import datetime as _dt
+    if not isinstance(v, str):
+        return None
+    try:
+        if len(v) == 10:
+            d = _dt.datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc)
+            return d + _dt.timedelta(days=1)  # valid through the end of that UTC day
+        d = _dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def apply_approvals(result: Dict[str, Any], entries: List[Dict[str, Any]], new_hashes: Dict[str, str],
+                    notes: Optional[List[Dict[str, Any]]] = None, now: Any = None) -> Dict[str, Any]:
+    """Skip approved changes in a --strict result. Marks skipped changes INFO with approved=True."""
+    import datetime as _dt
+    now = now or _dt.datetime.now(_dt.timezone.utc)
+    if result.get("kind") == "mcplock-fleet-result":
+        servers = {n: apply_approvals(r, [e for e in entries if e.get("server") in (None, n)],
+                                     dict(new_hashes, **{k.split("/", 1)[1]: v for k, v in new_hashes.items() if k.startswith(n + "/")}))
+                   for n, r in result["servers"].items()}
+        status = worst_status(s["status"] for s in servers.values())
+        counts = {s: sum(r["counts"][s] for r in servers.values()) for s in SEVERITIES}
+        out = dict(result, status=status, counts=counts, servers=servers)
+        return add_findings(out, notes or []) if notes else out
+    by_tool: Dict[str, List[Dict[str, Any]]] = {}
+    for e in entries:
+        by_tool.setdefault(e["tool"], []).append(e)
+    changes = []
+    extra = list(notes or [])
+    stale_reported = set()
+    for c in result.get("changes", []):
+        cands = by_tool.get(c.get("tool"), [])
+        if not cands or c.get("kind") in _APPROVAL_NEVER or c.get("severity") == "INFO":
+            changes.append(c)
+            continue
+        cur = new_hashes.get(c.get("tool"))
+        match = [e for e in cands if cur is not None and e["definition_sha256"] == cur]
+        if not match:
+            if c.get("tool") not in stale_reported:
+                stale_reported.add(c.get("tool"))
+                extra.append(_finding("INFO", "approval_stale", c.get("tool"),
+                                      "approval for '%s' does not match the current definition (the definition changed again)" % c.get("tool")))
+            changes.append(c)
+            continue
+        live = [e for e in match if "expires" not in e or _parse_expiry(e["expires"]) > now]
+        if not live:
+            extra.append(_finding("INFO", "approval_expired", c.get("tool"), "approval for '%s' has expired" % c.get("tool")))
+            changes.append(c)
+            continue
+        if c.get("severity") == "CRITICAL" and not c.get("strict_promoted") and not any(e.get("allow_critical") is True for e in live):
+            extra.append(_finding("INFO", "approval_needs_allow_critical", c.get("tool"),
+                                  "critical finding on '%s' is not approved: the approval lacks allow_critical: true" % c.get("tool")))
+            changes.append(c)
+            continue
+        c = dict(c, severity="INFO", approved=True, original_severity=c.get("severity"))
+        changes.append(c)
+    changes.extend(extra)
+    changes.sort(key=lambda c: (-SEVERITY_RANK[c["severity"]], c["tool"], c["kind"], c["location"]))
+    out = _summarize(changes, {k: v for k, v in result.items() if k not in ("status", "counts", "changes")})
+    return out
+
+
+def write_approval(path: str, tool: str, definition_sha256: str, reason: Optional[str] = None,
+                   expires: Optional[str] = None, allow_critical: bool = False, server: Optional[str] = None) -> Dict[str, Any]:
+    doc: Dict[str, Any] = {"kind": "mcplock-approvals", "approvals": []}
+    if os.path.exists(path):
+        entries, problems = load_approvals(path)
+        if any(p["kind"] in ("approvals_invalid", "approvals_tampered") for p in problems):
+            raise MCPLockError("refusing to update %s: %s" % (path, problems[0]["message"]))
+        old = load_json_file(path)
+        doc = dict(old, approvals=list(old["approvals"]))
+    entry: Dict[str, Any] = {"tool": tool, "definition_sha256": definition_sha256}
+    if server:
+        entry["server"] = server
+    if reason:
+        entry["reason"] = reason
+    if expires:
+        if _parse_expiry(expires) is None:
+            raise MCPLockError("invalid --expires %r (use YYYY-MM-DD or an ISO 8601 time)" % expires)
+        entry["expires"] = expires
+    if allow_critical:
+        entry["allow_critical"] = True
+    doc["approvals"] = [e for e in doc["approvals"] if not (e.get("tool") == tool and e.get("server") == server)] + [entry]
+    doc.pop(INTEGRITY_FIELD, None)
+    doc[INTEGRITY_FIELD] = approvals_digest(doc)
+    return doc
+
+import sys
+
+
+# ---------------------------------------------------------------------------
+# Config discovery (round 3)
+# ---------------------------------------------------------------------------
+# Read-only: finds MCP client config files, lists their servers, and never returns env/header values.
+def discovery_locations(home: Optional[str] = None, project: Optional[str] = None,
+                        platform: Optional[str] = None, environ: Optional[Dict[str, str]] = None) -> List[Tuple[str, str, str]]:
+    """Return (client, scope, path) for the standard config locations."""
+    environ = os.environ if environ is None else environ
+    home = home or environ.get("HOME") or os.path.expanduser("~")
+    project = project or os.getcwd()
+    platform = platform or sys.platform
+    if platform == "darwin":
+        app = os.path.join(home, "Library", "Application Support")
+    elif platform.startswith("win"):
+        app = environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    else:
+        app = environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    locs = [
+        ("claude-desktop", "user", os.path.join(app, "Claude", "claude_desktop_config.json")),
+        ("claude-code", "user", os.path.join(home, ".claude.json")),
+        ("cursor", "user", os.path.join(home, ".cursor", "mcp.json")),
+        ("windsurf", "user", os.path.join(home, ".codeium", "windsurf", "mcp_config.json")),
+        ("vscode", "user", os.path.join(app, "Code", "User", "mcp.json")),
+        ("vscode-insiders", "user", os.path.join(app, "Code - Insiders", "User", "mcp.json")),
+        ("cursor", "project", os.path.join(project, ".cursor", "mcp.json")),
+        ("vscode", "project", os.path.join(project, ".vscode", "mcp.json")),
+    ]
+    return locs
+
+
+def _redact_server(name: str, spec: Any) -> Dict[str, Any]:
+    if not isinstance(spec, dict):
+        return {"name": name, "transport": "invalid", "problem": "server entry is not an object"}
+    out: Dict[str, Any] = {"name": name}
+    if "command" in spec:
+        out["transport"] = "stdio"
+        argv = [str(spec.get("command"))] + [str(x) for x in (spec.get("args") or []) if isinstance(spec.get("args"), list)]
+        out["command"] = redact_argv(argv)
+    elif "url" in spec:
+        out["transport"] = str(spec.get("type") or "remote")
+        url = str(spec.get("url"))
+        out["url"] = re.sub(r"(//[^/@]*@)", "//<redacted>@", url.split("?", 1)[0]) + ("?<redacted>" if "?" in url else "")
+    elif "snapshot" in spec:
+        out["transport"] = "snapshot"
+        out["snapshot"] = str(spec.get("snapshot"))
+    else:
+        out["transport"] = "unknown"
+    for key in ("env", "headers"):
+        v = spec.get(key)
+        if isinstance(v, dict) and v:
+            out[key] = {str(k): "<redacted>" for k in sorted(v)}
+    if spec.get("disabled") is True:
+        out["disabled"] = True
+    return out
+
+
+def discover_configs(home: Optional[str] = None, project: Optional[str] = None,
+                     platform: Optional[str] = None, environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    configs = []
+    for client, scope, path in discovery_locations(home, project, platform, environ):
+        entry: Dict[str, Any] = {"client": client, "scope": scope, "path": path}
+        if not os.path.isfile(path):
+            entry["status"] = "missing"
+            configs.append(entry)
+            continue
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            if raw.startswith(b"\xef\xbb\xbf"):
+                raw = raw[3:]
+            doc = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            entry["status"] = "malformed"
+            entry["problem"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+            configs.append(entry)
+            continue
+        servers = None
+        if isinstance(doc, dict):
+            for key in ("mcpServers", "servers"):
+                if isinstance(doc.get(key), dict):
+                    servers = doc[key]
+                    break
+        if servers is None:
+            entry["status"] = "malformed" if not isinstance(doc, dict) else "no-servers"
+            if entry["status"] == "malformed":
+                entry["problem"] = "top level is not an object"
+            entry["servers"] = []
+        else:
+            entry["status"] = "ok"
+            entry["servers"] = [_redact_server(str(n), s) for n, s in sorted(servers.items())]
+        configs.append(entry)
+    found = [c for c in configs if c["status"] != "missing"]
+    return {"kind": "mcplock-discovery", "configs": configs, "configs_found": len(found),
+            "servers_found": sum(len(c.get("servers", [])) for c in found),
+            "problems": sum(1 for c in configs if c["status"] == "malformed")}
